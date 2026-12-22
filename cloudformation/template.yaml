@@ -30,6 +30,14 @@ Metadata:
           - IntegrationType
           - IntegrationHttpMethod
       - Label:
+          default: "CORS Configuration (optional)"
+        Parameters:
+          - EnableCors
+          - CorsAllowOrigin
+          - CorsAllowHeaders
+          - EnableDefault4xxCors
+          - EnableDefault5xxCors
+      - Label:
           default: "Advanced Configuration"
         Parameters:
           - CiSuffix
@@ -60,6 +68,16 @@ Metadata:
         default: "Environment"
       CiSuffix:
         default: "CI Suffix"
+      EnableCors:
+        default: "Enable CORS"
+      CorsAllowOrigin:
+        default: "CORS Allow Origin"
+      CorsAllowHeaders:
+        default: "CORS Allow Headers"
+      EnableDefault4xxCors:
+        default: "Enable CORS on Default 4XX Gateway Responses"
+      EnableDefault5xxCors:
+        default: "Enable CORS on Default 5XX Gateway Responses"
 
 Parameters:
   ProjectName:
@@ -169,7 +187,51 @@ Parameters:
     Default: ""
     Description: "CI suffix appended to the REST API name. A non-empty value marks a CI build pipeline, which creates the REST API. Leave empty to use RestApiId and ParentId instead."
 
+  EnableCors:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: "Enable CORS on the method. When true, a MOCK OPTIONS preflight method is created on the same resource and the method returns Access-Control-Allow-* headers. AWS_PROXY integrations must also return these headers from the Lambda function."
+
+  CorsAllowOrigin:
+    Type: String
+    Default: "*"
+    AllowedPattern: "^(\\*|https?://[a-zA-Z0-9.:/_-]+)$"
+    ConstraintDescription: "Must be * or a single origin such as https://app.example.com"
+    Description: "Value for Access-Control-Allow-Origin: * or a single origin. Used only when EnableCors is true."
+
+  CorsAllowHeaders:
+    Type: String
+    Default: "Content-Type,Authorization,X-Amz-Date,X-Amz-Security-Token,X-Api-Key"
+    AllowedPattern: "^[a-zA-Z0-9,_-]+$"
+    ConstraintDescription: "Must be a comma-separated list of header names (letters, numbers, hyphens, underscores; no spaces)"
+    Description: "Value for Access-Control-Allow-Headers (comma-separated, no spaces). Used only when EnableCors is true."
+
+  EnableDefault4xxCors:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: "Add CORS headers to the API's DEFAULT_4XX gateway responses (for example, 403 from AWS_IAM when the SigV4 token is missing), so browsers can read the error status. Gateway responses belong to the whole REST API, so this also affects other methods on an existing API. Uses CorsAllowOrigin and CorsAllowHeaders."
+
+  EnableDefault5xxCors:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: "Add CORS headers to the API's DEFAULT_5XX gateway responses, so browsers can read 5XX errors. Gateway responses belong to the whole REST API, so this also affects other methods on an existing API. Uses CorsAllowOrigin and CorsAllowHeaders."
+
 Rules:
+  CorsRequiresNonOptionsMethod:
+    RuleCondition: !Equals [!Ref EnableCors, "true"]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref HttpMethod, "OPTIONS"]]
+        AssertDescription: "HttpMethod cannot be OPTIONS when EnableCors is true, because the CORS preflight method uses OPTIONS"
+
   RequireExistingApiWhenNotCi:
     RuleCondition: !Equals [!Ref CiSuffix, ""]
     Assertions:
@@ -182,6 +244,13 @@ Rules:
 
 Conditions:
   IsCiBuild: !Not [!Equals [!Ref CiSuffix, ""]]
+  CorsEnabled: !Equals [!Ref EnableCors, "true"]
+  CorsIntegrationResponses: !And
+    - !Condition CorsEnabled
+    - !Equals [!Ref IntegrationType, "AWS"]
+  IsAnyMethod: !Equals [!Ref HttpMethod, "ANY"]
+  CorsDefault4xxGatewayResponse: !Equals [!Ref EnableDefault4xxCors, "true"]
+  CorsDefault5xxGatewayResponse: !Equals [!Ref EnableDefault5xxCors, "true"]
 
 Resources:
   LambdaFunctionRole:
@@ -293,6 +362,12 @@ Resources:
       HttpMethod: !Ref HttpMethod
       # Require SigV4 credentials for AgentCore Gateway and direct callers by default.
       AuthorizationType: !Ref AuthorizationType
+      MethodResponses: !If
+        - CorsEnabled
+        - - StatusCode: "200"
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Origin: true
+        - !Ref AWS::NoValue
       Integration:
         Type: !Ref IntegrationType
         IntegrationHttpMethod: !Ref IntegrationHttpMethod
@@ -302,6 +377,70 @@ Resources:
             - "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FunctionArn}/invocations"
             - FunctionArn: !GetAtt LambdaFunction.Arn
           - !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${LambdaFunctionArn}/invocations"
+        IntegrationResponses: !If
+          - CorsIntegrationResponses
+          - - StatusCode: "200"
+              ResponseParameters:
+                method.response.header.Access-Control-Allow-Origin: !Sub "'${CorsAllowOrigin}'"
+          - !Ref AWS::NoValue
+
+  CorsPreflightMethod:
+    Type: AWS::ApiGateway::Method
+    Condition: CorsEnabled
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "CORS preflight (OPTIONS) method on the same resource as RestApiMethod. Answers browser preflight requests with a MOCK integration. Created only when EnableCors is true."
+    Properties:
+      RestApiId: !If [IsCiBuild, !Ref RestApi, !Ref RestApiId]
+      ResourceId: !If [IsCiBuild, !Ref RestApiResource, !Ref ExistingResourceId]
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      MethodResponses:
+        - StatusCode: "200"
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Origin: true
+            method.response.header.Access-Control-Allow-Headers: true
+            method.response.header.Access-Control-Allow-Methods: true
+      Integration:
+        Type: MOCK
+        RequestTemplates:
+          application/json: '{"statusCode": 200}'
+        IntegrationResponses:
+          - StatusCode: "200"
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Origin: !Sub "'${CorsAllowOrigin}'"
+              method.response.header.Access-Control-Allow-Headers: !Sub "'${CorsAllowHeaders}'"
+              method.response.header.Access-Control-Allow-Methods: !If
+                - IsAnyMethod
+                - "'*'"
+                - !Sub "'${HttpMethod},OPTIONS'"
+  Default4xxGatewayResponse:
+    Type: AWS::ApiGateway::GatewayResponse
+    Condition: CorsDefault4xxGatewayResponse
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "Adds CORS headers to DEFAULT_4XX gateway responses so browsers can read errors that API Gateway generates (such as 403 for a missing SigV4 token). Applies to the whole REST API."
+    Properties:
+      RestApiId: !If [IsCiBuild, !Ref RestApi, !Ref RestApiId]
+      ResponseType: DEFAULT_4XX
+      ResponseParameters:
+        gatewayresponse.header.Access-Control-Allow-Origin: !Sub "'${CorsAllowOrigin}'"
+        gatewayresponse.header.Access-Control-Allow-Headers: !Sub "'${CorsAllowHeaders}'"
+        gatewayresponse.header.Access-Control-Allow-Methods: "'DELETE,GET,HEAD,OPTIONS,PATCH,POST,PUT'"
+
+  Default5xxGatewayResponse:
+    Type: AWS::ApiGateway::GatewayResponse
+    Condition: CorsDefault5xxGatewayResponse
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "Adds CORS headers to DEFAULT_5XX gateway responses so browsers can read errors that API Gateway generates. Applies to the whole REST API."
+    Properties:
+      RestApiId: !If [IsCiBuild, !Ref RestApi, !Ref RestApiId]
+      ResponseType: DEFAULT_5XX
+      ResponseParameters:
+        gatewayresponse.header.Access-Control-Allow-Origin: !Sub "'${CorsAllowOrigin}'"
+        gatewayresponse.header.Access-Control-Allow-Headers: !Sub "'${CorsAllowHeaders}'"
+        gatewayresponse.header.Access-Control-Allow-Methods: "'DELETE,GET,HEAD,OPTIONS,PATCH,POST,PUT'"
 
 Outputs:
   RestApiMethodId:

@@ -36,6 +36,8 @@ This is a **nested stack template** designed to be invoked from a parent/root Cl
 - ✅ Lambda proxy integration (`AWS_PROXY`) or Lambda `AWS` integration
 - ✅ Authorization defaults to `AWS_IAM` (SigV4)
 - ✅ Parameterised HTTP method, authorization, integration type, and integration HTTP method
+- ✅ Optional CORS on the method (`EnableCors`), with a MOCK `OPTIONS` preflight method
+- ✅ Optional CORS headers on `DEFAULT_4XX` and `DEFAULT_5XX` gateway responses
 - ✅ Rules that require existing API inputs when not a CI build
 
 ## Parameters
@@ -49,11 +51,34 @@ This is a **nested stack template** designed to be invoked from a parent/root Cl
 | `RestApiId` | String | `""` | Existing REST API ID. Required when `CiSuffix` is empty |
 | `ParentId` | String | `""` | Parent resource ID for `PathPart`. Required when `CiSuffix` is empty |
 | `ExistingResourceId` | String | `""` | Existing resource ID the method attaches to. Required when `CiSuffix` is empty |
-| `HttpMethod` | String | `GET` | Method: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`, `ANY` |
+| `RoutePath` | String | `orders` | Full resource path used to scope the Lambda invoke permission for non-CI builds (for example `orders/{orderId}`). Ignored for CI builds |
+| `HttpMethod` | String | `GET` | Method: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`, `ANY`. Cannot be `OPTIONS` when `EnableCors` is `true` |
 | `AuthorizationType` | String | `AWS_IAM` | `AWS_IAM` or `NONE` |
-| `LambdaFunctionArn` | String | — | ARN of the Lambda function to invoke (required) |
+| `LambdaFunctionArn` | String | — | ARN of the Lambda function to invoke (required for non-CI builds) |
 | `IntegrationType` | String | `AWS_PROXY` | `AWS_PROXY` or `AWS` |
 | `IntegrationHttpMethod` | String | `POST` | HTTP method API Gateway uses to call Lambda (`POST` required for Lambda) |
+| `EnableCors` | String | `false` | `true` adds CORS to the method: a MOCK `OPTIONS` preflight method on the same resource, and `Access-Control-Allow-*` headers on the method response |
+| `CorsAllowOrigin` | String | `*` | `Access-Control-Allow-Origin` value: `*` or one origin such as `https://app.example.com`. Used when `EnableCors` or a gateway-response flag is `true` |
+| `CorsAllowHeaders` | String | `Content-Type,Authorization,X-Amz-Date,X-Amz-Security-Token,X-Api-Key` | `Access-Control-Allow-Headers` value, comma-separated with no spaces |
+| `EnableDefault4xxCors` | String | `false` | `true` adds CORS headers to the API's `DEFAULT_4XX` gateway responses (for example, the 403 returned for a missing SigV4 token) |
+| `EnableDefault5xxCors` | String | `false` | `true` adds CORS headers to the API's `DEFAULT_5XX` gateway responses |
+
+## CORS
+
+Browsers send an `OPTIONS` preflight request before some cross-origin calls. There are three independent CORS switches:
+
+| Switch | What it creates |
+| ------ | --------------- |
+| `EnableCors=true` | A MOCK `OPTIONS` method (`CorsPreflightMethod`) on the same resource, plus `Access-Control-Allow-*` response headers on the method |
+| `EnableDefault4xxCors=true` | CORS headers on the REST API's `DEFAULT_4XX` gateway responses |
+| `EnableDefault5xxCors=true` | CORS headers on the REST API's `DEFAULT_5XX` gateway responses |
+
+Things to know:
+
+- **`AWS_PROXY` integrations**: API Gateway does not add CORS headers to proxy responses. The Lambda function must return `Access-Control-Allow-Origin` itself. The sample Lambda in CI builds does not, so calls to it stay blocked by browsers even with `EnableCors=true`.
+- **Gateway responses apply to the whole REST API.** In non-CI builds the API is an existing shared one, so `EnableDefault4xxCors` and `EnableDefault5xxCors` change error responses for every resource on it. Any existing `DEFAULT_4XX` or `DEFAULT_5XX` gateway response on that API is overwritten, and deleting the stack resets them to API Gateway defaults.
+- **Non-CI builds with `EnableCors=true`**: if `ExistingResourceId` already has an `OPTIONS` method, the stack fails with a conflict.
+- Enabling CORS on a method with `AuthorizationType=AWS_IAM` is fine: preflight requests are sent without credentials and the `OPTIONS` method uses no authorization.
 
 ## Outputs
 
@@ -83,6 +108,10 @@ OrdersMethodNestedStack:
       LambdaFunctionArn: !GetAtt ListOrdersFunction.Arn
       IntegrationType: AWS_PROXY
       IntegrationHttpMethod: POST
+      EnableCors: "true"
+      CorsAllowOrigin: https://app.example.com
+      EnableDefault4xxCors: "true"
+      EnableDefault5xxCors: "true"
     Tags:
       - Key: Environment
         Value: !Ref Environment
@@ -116,6 +145,22 @@ aws cloudformation create-stack \
     ParameterKey=ParentId,ParameterValue=root456 \
     ParameterKey=ExistingResourceId,ParameterValue=res789 \
     ParameterKey=LambdaFunctionArn,ParameterValue=arn:aws:lambda:us-east-1:123456789012:function:list-orders
+
+# Non-CI build with CORS: preflight on the method, plus CORS on 4XX/5XX gateway responses
+aws cloudformation create-stack \
+  --stack-name cfn-nested-aws-api-gateway-method-cors \
+  --template-body file://cloudformation/template.yaml \
+  --parameters \
+    ParameterKey=ProjectName,ParameterValue=myproject \
+    ParameterKey=Environment,ParameterValue=devl \
+    ParameterKey=RestApiId,ParameterValue=abc123xyz \
+    ParameterKey=ParentId,ParameterValue=root456 \
+    ParameterKey=ExistingResourceId,ParameterValue=res789 \
+    ParameterKey=LambdaFunctionArn,ParameterValue=arn:aws:lambda:us-east-1:123456789012:function:list-orders \
+    ParameterKey=EnableCors,ParameterValue=true \
+    ParameterKey=CorsAllowOrigin,ParameterValue=https://app.example.com \
+    ParameterKey=EnableDefault4xxCors,ParameterValue=true \
+    ParameterKey=EnableDefault5xxCors,ParameterValue=true
 ```
 
 The Lambda function must also grant `apigateway.amazonaws.com` permission to invoke it. This template does not create that permission.
@@ -133,7 +178,8 @@ Example: `myproject-api-123456789012-devl-us-east-1-pipeline-12345`
 ## Best Practices Implemented
 
 - ✅ Authorization defaults to AWS IAM (SigV4)
-- ✅ Parameter validation for the Lambda ARN, HTTP method, and integration settings
+- ✅ Parameter validation for the Lambda ARN, HTTP method, integration, and CORS settings
+- ✅ CORS is opt-in, so existing deployments are unchanged unless the CORS parameters are set
 - ✅ REST API tagged with `ProjectName` and `Environment` for CI builds
 - ✅ Conditional logic so the same template works for CI and existing-API deployments
 
